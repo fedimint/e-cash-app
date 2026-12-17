@@ -541,6 +541,7 @@
   "createNewWalletDescription": "Configura una billetera nueva con una frase semilla segura.",
   "recoverWallet": "Recuperar Billetera",
   "recoverWalletDescription": "Restaura tu billetera usando una frase de recuperación.",
+  "couldNotOpenWallet": "No se pudo abrir esta billetera. La semilla guardada no se modificó.",
   "loadingPrices": "Cargando precios...",
   "priceUnavailable": "Precio no disponible",
   "moduleProgress": "Progreso del módulo {module}",

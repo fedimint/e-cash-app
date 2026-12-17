@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::{Duration, UNIX_EPOCH};
 
+use fedimint_bip39::{Language, Mnemonic};
+use fedimint_client::db::EncodedClientSecretKey;
 use fedimint_client::module::module::recovery::RecoveryProgress;
+use fedimint_client::Client;
 use fedimint_core::config::FederationId;
 use fedimint_core::core::ModuleKind;
 use fedimint_core::db::mem_impl::MemDatabase;
@@ -23,8 +26,8 @@ use crate::multimint::{
     aggregate_recovery_progress, gross_invoice_for_contract, guardian_session_statuses,
     load_guardian_sessions, meta_fields_after_fetch, migrate_federation_meta_v3,
     record_guardian_session, recovery_module_for_kind, FederationMeta, FederationSelector,
-    Guardian, GuardianSessionStatus, MetaFetch, MetaFields, Multimint, RecoveryModule, Transaction,
-    TransactionKind, MAX_GATEWAY_PPM, TRANSACTION_PAGE_SIZE,
+    Guardian, GuardianSessionStatus, MetaFetch, MetaFields, Multimint, MultimintCreation,
+    RecoveryModule, Transaction, TransactionKind, MAX_GATEWAY_PPM, TRANSACTION_PAGE_SIZE,
 };
 
 /// A cached entry from before the guardians went quiet: shutdown announced.
@@ -635,4 +638,202 @@ fn a_recovery_that_fills_the_last_page_is_not_repeated() {
     assert_eq!(pages.len(), 2);
     assert!(pages[1].is_empty());
     assert_eq!(recovery_count(&pages), 1);
+}
+
+fn memory_db() -> Database {
+    Database::new(MemDatabase::new(), ModuleDecoderRegistry::default())
+}
+
+/// BIP39 English test vector.
+const RECOVERY_PHRASE: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+fn recovery_mnemonic() -> Mnemonic {
+    Mnemonic::parse_in_normalized(Language::English, RECOVERY_PHRASE)
+        .expect("the BIP39 test vector is a valid phrase")
+}
+
+async fn stored_seed_bytes(db: &Database) -> Option<Vec<u8>> {
+    let mut dbtx = db.begin_transaction_nc().await;
+    dbtx.get_value(&EncodedClientSecretKey).await
+}
+
+/// `Result::expect_err` needs `Debug` on the success type, which `Multimint` does not implement.
+async fn open_wallet_error(db: Database, creation: MultimintCreation) -> anyhow::Error {
+    match Multimint::new(db, creation).await {
+        Ok(_) => panic!("wallet seed setup must fail"),
+        Err(err) => err,
+    }
+}
+
+#[tokio::test]
+async fn load_existing_errors_when_no_seed_is_stored() {
+    let err = open_wallet_error(memory_db(), MultimintCreation::LoadExisting).await;
+    assert!(
+        err.to_string().contains("no wallet seed is stored"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn load_existing_errors_when_the_seed_encoding_is_corrupt() {
+    let db = memory_db();
+    let mut dbtx = db.begin_transaction().await;
+    // A BigSize length marker with its length bytes missing. The outer database
+    // value is a valid `Vec<u8>`; the secret it contains does not decode.
+    let _ = dbtx
+        .insert_entry(&EncodedClientSecretKey, &vec![0xfd])
+        .await;
+    dbtx.commit_tx().await;
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::LoadExisting).await;
+    assert!(
+        err.to_string()
+            .contains("stored wallet seed is corrupt and was left unchanged"),
+        "{err:#}"
+    );
+    assert_eq!(stored_seed_bytes(&db).await, Some(vec![0xfd]));
+}
+
+#[tokio::test]
+async fn load_existing_errors_when_entropy_is_not_a_mnemonic() {
+    let db = memory_db();
+    Client::store_encodable_client_secret(&db, vec![1u8, 2, 3])
+        .await
+        .expect("an empty database accepts a seed");
+    let before = stored_seed_bytes(&db).await;
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::LoadExisting).await;
+    assert!(
+        err.to_string()
+            .contains("stored wallet seed is corrupt and was left unchanged"),
+        "{err:#}"
+    );
+    assert_eq!(stored_seed_bytes(&db).await, before);
+}
+
+#[tokio::test]
+async fn new_refuses_to_replace_an_existing_seed() {
+    let db = memory_db();
+    Client::store_encodable_client_secret(&db, recovery_mnemonic().to_entropy())
+        .await
+        .expect("an empty database accepts a seed");
+    let before = Client::load_decodable_client_secret::<Vec<u8>>(&db)
+        .await
+        .expect("the seed reads back");
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::New).await;
+    assert!(
+        err.to_string()
+            .contains("refusing to replace an existing wallet seed"),
+        "{err:#}"
+    );
+    let after = Client::load_decodable_client_secret::<Vec<u8>>(&db)
+        .await
+        .expect("the original seed is still there");
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn new_from_mnemonic_refuses_to_replace_an_existing_seed() {
+    let db = memory_db();
+    Client::store_encodable_client_secret(&db, recovery_mnemonic().to_entropy())
+        .await
+        .expect("an empty database accepts a seed");
+    let before = Client::load_decodable_client_secret::<Vec<u8>>(&db)
+        .await
+        .expect("the seed reads back");
+    // A different valid BIP39 test vector.
+    let other = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    let err = open_wallet_error(
+        db.clone(),
+        MultimintCreation::NewFromMnemonic { words: other },
+    )
+    .await;
+    assert!(
+        err.to_string()
+            .contains("refusing to replace an existing wallet seed"),
+        "{err:#}"
+    );
+    let after = Client::load_decodable_client_secret::<Vec<u8>>(&db)
+        .await
+        .expect("the original seed is still there");
+    assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn new_from_mnemonic_refuses_even_when_the_phrase_matches_the_stored_seed() {
+    let db = memory_db();
+    Client::store_encodable_client_secret(&db, recovery_mnemonic().to_entropy())
+        .await
+        .expect("an empty database accepts a seed");
+    let before = stored_seed_bytes(&db).await;
+    let words = RECOVERY_PHRASE
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::NewFromMnemonic { words }).await;
+    assert!(
+        err.to_string()
+            .contains("refusing to replace an existing wallet seed"),
+        "{err:#}"
+    );
+    assert_eq!(stored_seed_bytes(&db).await, before);
+}
+
+#[tokio::test]
+async fn new_from_mnemonic_refuses_to_replace_a_corrupt_seed() {
+    let db = memory_db();
+    let mut dbtx = db.begin_transaction().await;
+    let _ = dbtx
+        .insert_entry(&EncodedClientSecretKey, &vec![0xfd])
+        .await;
+    dbtx.commit_tx().await;
+    let words = RECOVERY_PHRASE
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::NewFromMnemonic { words }).await;
+    assert!(
+        err.to_string()
+            .contains("refusing to replace an existing wallet seed"),
+        "{err:#}"
+    );
+    assert_eq!(stored_seed_bytes(&db).await, Some(vec![0xfd]));
+}
+
+#[tokio::test]
+async fn invalid_mnemonic_does_not_store_a_seed() {
+    let db = memory_db();
+    let words = vec!["not".to_string(), "a".to_string(), "seed".to_string()];
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::NewFromMnemonic { words }).await;
+    assert!(
+        !err.to_string().is_empty(),
+        "an invalid phrase must return an error"
+    );
+    assert_eq!(stored_seed_bytes(&db).await, None);
+}
+
+#[tokio::test]
+async fn load_existing_errors_when_the_stored_entropy_is_too_long() {
+    let db = memory_db();
+    Client::store_encodable_client_secret(&db, vec![7u8; 64])
+        .await
+        .expect("an empty database accepts a seed");
+    let before = stored_seed_bytes(&db).await;
+
+    let err = open_wallet_error(db.clone(), MultimintCreation::LoadExisting).await;
+    assert!(
+        err.to_string()
+            .contains("stored wallet seed is corrupt and was left unchanged"),
+        "{err:#}"
+    );
+    assert_eq!(stored_seed_bytes(&db).await, before);
 }

@@ -57,9 +57,11 @@ class _CreateWalletState extends State<CreateWallet> {
           ),
         );
       }
-    } catch (e) {
+    } catch (e, st) {
       setState(() => _isCreating = false);
-      AppLogger.instance.error("Error creating wallet: $e");
+      AppLogger.instance.error("Error creating wallet: $e\n$st");
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
     }
   }
 
@@ -85,8 +87,10 @@ class _CreateWalletState extends State<CreateWallet> {
           (route) => false,
         );
       }
-    } catch (e) {
-      AppLogger.instance.error("Error creating wallet: $e");
+    } catch (e, st) {
+      AppLogger.instance.error("Error creating wallet: $e\n$st");
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
     }
   }
 
