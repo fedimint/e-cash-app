@@ -54,6 +54,12 @@ pub async fn parse_text<C: ParseContext + ?Sized>(
 ) -> anyhow::Result<(ParsedText, Option<FederationSelector>)> {
     // LUD-17: lnurlw:// is a raw-scheme Boltcard / LNURL-withdraw URI.
     // Convert to http(s) and return immediately — no balance needed (receive flow).
+    // Refused here so an onion withdraw does not fall through and get treated
+    // as an unsupported payment. The fetch path refuses the same host before
+    // any DNS lookup; see `insecure_lnurl_reason`.
+    if crate::lnurl_client::lnurlw_targets_onion(&text) {
+        return Err(anyhow!("{}", crate::lnurl_client::ONION_LNURL_UNSUPPORTED));
+    }
     if let Some(url) = crate::lnurl_client::withdraw_uri_to_http(&text) {
         let fed = match &selected {
             Some(f) => Some(f.clone()),

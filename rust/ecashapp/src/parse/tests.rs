@@ -407,6 +407,89 @@ async fn lnurlw_uri_returns_lnurl_withdraw_variant() {
 }
 
 #[tokio::test]
+async fn lnurlw_uppercase_scheme_returns_lnurl_withdraw() {
+    // RFC 3986: scheme names are case-insensitive. NFC tags emit `LNURLW://`.
+    let fed_sel = fed(0x01, "fed-btc", Some("bitcoin"));
+    let ctx = FakeParseContext {
+        feds: vec![fed_sel.clone()],
+        ..Default::default()
+    };
+
+    let uri = "LNURLW://Pay.Example.com/withdraw?k1=deadbeef".to_string();
+    let (parsed, selected) = parse_text(uri, &ctx, None).await.unwrap();
+    match parsed {
+        ParsedText::LnurlWithdraw(url) => {
+            assert_eq!(url, "https://pay.example.com/withdraw?k1=deadbeef");
+        }
+        other => panic!("expected LnurlWithdraw, got {other:?}"),
+    }
+    assert_eq!(selected.unwrap().federation_id, fed_sel.federation_id);
+}
+
+#[tokio::test]
+async fn lnurlw_ipv6_loopback_uses_http() {
+    // `::1` is loopback. Both the bracketed URI form and the bare form a
+    // dev endpoint emits have to stay on plain http, including an explicit port.
+    let fed_sel = fed(0x01, "fed-btc", Some("bitcoin"));
+    let ctx = FakeParseContext {
+        feds: vec![fed_sel.clone()],
+        ..Default::default()
+    };
+
+    for uri in [
+        "lnurlw://[::1]/withdraw?k1=abc",
+        "lnurlw://[::1]:8080/withdraw?k1=abc",
+        "lnurlw://::1/withdraw?k1=abc",
+        "lnurlw://::1:8080/withdraw?k1=abc",
+        "LNURLW://[::1]:8080/withdraw?k1=abc",
+    ] {
+        let (parsed, _) = parse_text(uri.to_string(), &ctx, Some(fed_sel.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{uri} should parse, got {e}"));
+        match parsed {
+            ParsedText::LnurlWithdraw(url) => {
+                let expected = if uri.contains(":8080") {
+                    "http://[::1]:8080/withdraw?k1=abc"
+                } else {
+                    "http://[::1]/withdraw?k1=abc"
+                };
+                assert_eq!(url, expected, "{uri}");
+            }
+            other => panic!("{uri}: expected LnurlWithdraw, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn lnurlw_onion_is_refused_before_dns() {
+    // No Tor proxy. Converting this to http:// and fetching it would leak the
+    // name to the system resolver. The error must not echo the query, which
+    // can carry a one-time secret.
+    let fed_sel = fed(0x01, "fed-btc", Some("bitcoin"));
+    let ctx = FakeParseContext {
+        feds: vec![fed_sel],
+        ..Default::default()
+    };
+
+    for uri in [
+        "lnurlw://abcdefghijklmnop.onion/withdraw?k1=deadbeef",
+        "LNURLW://AbC.ONION/withdraw?k1=deadbeef",
+        "lnurlw://abcdefghijklmnop.onion:80/withdraw?k1=deadbeef",
+    ] {
+        let error = parse_text(uri.to_string(), &ctx, None)
+            .await
+            .expect_err("onion withdraw must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no Tor proxy") && message.contains("DNS"),
+            "{uri} -> {message}"
+        );
+        assert!(!message.contains("deadbeef"), "{message}");
+        assert!(!message.contains("abcdefghijklmnop"), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn lnurlw_uri_with_selected_federation_uses_it() {
     let fed_sel = fed(0x01, "fed-btc", Some("bitcoin"));
     let ctx = FakeParseContext {

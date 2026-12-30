@@ -323,9 +323,52 @@ fn withdraw_uri_to_http_android_emulator_uses_http() {
 }
 
 #[test]
-fn withdraw_uri_to_http_onion_uses_http() {
-    let result = withdraw_uri_to_http("lnurlw://abc.onion/withdraw?k1=abc");
-    assert_eq!(result, Some("http://abc.onion/withdraw?k1=abc".to_string()));
+fn withdraw_uri_to_http_onion_is_refused() {
+    // Returning an http URL would be fetched through the system resolver.
+    assert!(withdraw_uri_to_http("lnurlw://abc.onion/withdraw?k1=abc").is_none());
+    assert!(withdraw_uri_to_http("LNURLW://AbC.ONION/withdraw?k1=abc").is_none());
+    assert!(lnurlw_targets_onion(
+        "lnurlw://abc.onion/withdraw?k1=SECRET"
+    ));
+    assert!(!lnurlw_targets_onion(
+        "lnurlw://pay.example.com/withdraw?next=.onion&k1=SECRET"
+    ));
+    // A name that merely contains the letters is not a hidden service.
+    assert_eq!(
+        withdraw_uri_to_http("lnurlw://onion.example.com/withdraw?k1=abc").as_deref(),
+        Some("https://onion.example.com/withdraw?k1=abc")
+    );
+    assert_eq!(
+        withdraw_uri_to_http("lnurlw://abc.onion.example.com/withdraw?k1=abc").as_deref(),
+        Some("https://abc.onion.example.com/withdraw?k1=abc")
+    );
+}
+
+#[test]
+fn withdraw_uri_to_http_ipv6_loopback_uses_http() {
+    assert_eq!(
+        withdraw_uri_to_http("lnurlw://[::1]/withdraw?k1=abc").as_deref(),
+        Some("http://[::1]/withdraw?k1=abc")
+    );
+    assert_eq!(
+        withdraw_uri_to_http("lnurlw://[::1]:8080/withdraw?k1=abc").as_deref(),
+        Some("http://[::1]:8080/withdraw?k1=abc")
+    );
+    // Bare `::1` is not a valid URI host; bracket it rather than dropping it.
+    assert_eq!(
+        withdraw_uri_to_http("lnurlw://::1/withdraw?k1=abc").as_deref(),
+        Some("http://[::1]/withdraw?k1=abc")
+    );
+    assert_eq!(
+        withdraw_uri_to_http("lnurlw://::1:8080/withdraw?k1=abc").as_deref(),
+        Some("http://[::1]:8080/withdraw?k1=abc")
+    );
+    // `::1` as userinfo must not be rewritten into the loopback host.
+    assert!(withdraw_uri_to_http("lnurlw://::1@evil.example.com/w?k1=abc").is_none());
+    // A port that is not a u16 is not rewritten into a loopback URL.
+    assert!(withdraw_uri_to_http("lnurlw://::1:70000/withdraw?k1=abc").is_none());
+    assert!(withdraw_uri_to_http("lnurlw://::1:abc/withdraw?k1=abc").is_none());
+    assert!(withdraw_uri_to_http("lnurlw://[::1/withdraw?k1=abc").is_none());
 }
 
 #[test]
@@ -449,7 +492,7 @@ fn test_check_lnurl_url_accepts_https_and_local_http() {
         "http://10.0.2.2:5000/lnurlp",
         "http://192.168.1.10:5000/lnurlp",
         "http://lnbits.local/lnurlp",
-        "http://abc.onion/lnurlp",
+        "http://[::1]:5000/lnurlp",
     ] {
         assert!(check_lnurl_url(url).is_ok(), "{url}");
     }
@@ -465,9 +508,27 @@ fn test_check_lnurl_url_rejects_everything_else() {
         "https://user:pass@pay.example.com/lnurlp",
         "https://localhost:x@evil.example.com/lnurlp",
         "http://user@localhost:5000/lnurlp",
+        "http://abc.onion/lnurlp",
+        "https://abc.onion/lnurlp",
+        "lnurlw://abc.onion/lnurlp",
         "not a url",
     ] {
         assert!(check_lnurl_url(url).is_err(), "{url}");
+    }
+}
+
+#[test]
+fn test_check_lnurl_url_rejects_onion_before_any_lookup() {
+    // Pure: `Url::parse` does not resolve. The message is the policy string,
+    // not a DNS error, and it does not echo the one-time secret.
+    for url in [
+        "http://abc.onion/w?k1=SECRET",
+        "https://abc.ONION/w?k1=SECRET",
+        "lnurlw://abc.onion/w?k1=SECRET",
+    ] {
+        let error = check_lnurl_url(url).unwrap_err();
+        assert_eq!(error, ONION_LNURL_UNSUPPORTED, "{url}");
+        assert!(!error.contains("SECRET"), "{error}");
     }
 }
 

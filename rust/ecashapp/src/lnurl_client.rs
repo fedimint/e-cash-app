@@ -9,6 +9,7 @@
 //! The `#[frb]` entry points that call in here stay in `lib.rs`, which is where
 //! the Flutter-facing surface lives.
 
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
@@ -300,17 +301,30 @@ fn redact_request_error(url: &str, e: reqwest::Error) -> String {
     }
 }
 
+/// Refused before any socket is opened. The app has no Tor proxy, so asking
+/// the system resolver for a `.onion` name would leak it and then fail.
+/// Static, and never includes the URL: a withdraw link can carry a one-time
+/// secret.
+pub(crate) const ONION_LNURL_UNSUPPORTED: &str = "LNURL to a .onion address is not supported; this app has no Tor proxy and will not look the name up over DNS";
+
 /// Why an LNURL URL may not be fetched, if it may not. The reason never
 /// includes the URL, which may carry one-time secrets.
 ///
-/// HTTPS only, except plain HTTP to a local or `.onion` host (the same hosts
-/// relays may reach over `ws://`), which regtest and local development use.
-/// Anywhere else, anyone on the network path could swap the pay invoice for
-/// their own of the same amount, which [`verify_invoice`] cannot detect, or
-/// read a withdraw's `k1` and a Boltcard's `p`/`c`. Credentials in the URL are
-/// refused too: no LNURL service needs them, and `user@host` is how a URL is
-/// made to look like it points somewhere it does not.
+/// HTTPS only, except plain HTTP to a local host (the same hosts relays may
+/// reach over `ws://`, other than `.onion`), which regtest and local
+/// development use. Anywhere else, anyone on the network path could swap the
+/// pay invoice for their own of the same amount, which [`verify_invoice`]
+/// cannot detect, or read a withdraw's `k1` and a Boltcard's `p`/`c`.
+/// `.onion` is refused outright: there is no Tor proxy, and a normal lookup
+/// leaks the name. Credentials in the URL are refused too: no LNURL service
+/// needs them, and `user@host` is how a URL is made to look like it points
+/// somewhere it does not.
 fn insecure_lnurl_reason(url: &reqwest::Url) -> Option<&'static str> {
+    // Before the scheme check, so `lnurlw://` and a redirect to `.onion` fail
+    // here instead of being handed to the HTTP client.
+    if url.host_str().is_some_and(is_onion_host) {
+        return Some(ONION_LNURL_UNSUPPORTED);
+    }
     let allowed = match url.scheme() {
         "https" => true,
         "http" => url
@@ -319,7 +333,7 @@ fn insecure_lnurl_reason(url: &reqwest::Url) -> Option<&'static str> {
         _ => false,
     };
     if !allowed {
-        return Some("LNURL must use https:// (plain http:// only to a local or .onion host)");
+        return Some("LNURL must use https:// (plain http:// only to a local host)");
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Some("LNURL URL must not contain credentials");
@@ -441,13 +455,27 @@ fn build_withdraw_callback_url(callback: &str, k1: &str, invoice: &str) -> Strin
     format!("{}{}k1={}&pr={}", callback, separator, k1, invoice)
 }
 
-/// Convert an `lnurlw://` URI to its `http(s)://` equivalent (LUD-17): plain
-/// `http` for a local or `.onion` host, `https` otherwise. Returns `None` for
-/// anything else, including a URI without a host or with `user@` credentials,
-/// which only serve to disguise the real host.
-pub(crate) fn withdraw_uri_to_http(uri: &str) -> Option<String> {
-    // Must start with the lnurlw scheme (case-insensitive). `get` rather than a
-    // slice so a multi-byte char straddling the prefix returns None, not a panic.
+/// Whether `host` is a Tor hidden-service name, as [`reqwest::Url::host_str`]
+/// returns it.
+///
+/// A substring search of the whole URI would treat `?next=.onion` as a hidden
+/// service. The label before `.onion` has to be non-empty.
+fn is_onion_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host.ends_with(".onion") && host.len() > ".onion".len()
+}
+
+/// `lnurlw://` with the scheme stripped, or `None` when `uri` is not one.
+///
+/// A bare `::1` host is rewritten to `[::1]`. Without the brackets the URL
+/// parser rejects it, and an IPv6 loopback development endpoint would miss the
+/// plain-`http` exception. Only that exact host (optional numeric port) is
+/// rewritten; an authority containing `@` is left alone so the rewrite cannot
+/// point the request at a different host.
+fn prepared_lnurlw_rest(uri: &str) -> Option<Cow<'_, str>> {
+    // `get` rather than a slice so a multi-byte char straddling the prefix
+    // returns None, not a panic. The scheme compare is case-insensitive:
+    // NFC tags commonly emit `LNURLW://`.
     const PREFIX: &str = "lnurlw://";
     if !uri.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
         return None;
@@ -458,7 +486,57 @@ pub(crate) fn withdraw_uri_to_http(uri: &str) -> Option<String> {
     if rest.is_empty() || rest.starts_with('/') {
         return None;
     }
+    Some(match bracket_bare_ipv6_loopback(rest) {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => Cow::Borrowed(rest),
+    })
+}
+
+/// Rewrite `::1` / `::1:<port>` to the bracketed form the URL parser accepts.
+fn bracket_bare_ipv6_loopback(rest: &str) -> Option<String> {
+    let host_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    if authority.contains('@') {
+        return None;
+    }
+    let tail = &rest[host_end..];
+    if authority == "::1" {
+        return Some(format!("[::1]{tail}"));
+    }
+    let port = authority.strip_prefix("::1:")?;
+    if port.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(format!("[::1]:{port}{tail}"))
+}
+
+/// `lnurlw://` whose host is a `.onion` name.
+///
+/// The text parser refuses these before the generic parser. Fetching one
+/// would leak the name to DNS; see [`ONION_LNURL_UNSUPPORTED`].
+pub(crate) fn lnurlw_targets_onion(uri: &str) -> bool {
+    let Some(rest) = prepared_lnurlw_rest(uri) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("https://{rest}")) else {
+        return false;
+    };
+    url.host_str().is_some_and(is_onion_host)
+}
+
+/// Convert an `lnurlw://` URI to its `http(s)://` equivalent (LUD-17): plain
+/// `http` for a local host, `https` otherwise. Returns `None` for anything
+/// else, including a `.onion` host (no Tor proxy — see
+/// [`ONION_LNURL_UNSUPPORTED`]), a URI without a host, or `user@` credentials,
+/// which only serve to disguise the real host.
+pub(crate) fn withdraw_uri_to_http(uri: &str) -> Option<String> {
+    let rest = prepared_lnurlw_rest(uri)?;
     let url = reqwest::Url::parse(&format!("https://{rest}")).ok()?;
+    // Refused before the local-host exception. `.onion` is "local" to the
+    // relay check, but fetching it here still uses the system resolver.
+    if url.host_str().is_some_and(is_onion_host) {
+        return None;
+    }
     // Local hosts are re-parsed as http rather than switched with `set_scheme`:
     // the https parse already dropped an explicit `:443` as the default port,
     // so switching the scheme would silently move the request to port 80.
