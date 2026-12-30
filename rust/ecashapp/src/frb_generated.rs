@@ -11463,12 +11463,11 @@ fn wire__crate__create_multimint_from_words_impl(
             let api_is_desktop = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
-                transform_result_sse::<_, ()>(
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = Result::<_, ()>::Ok({
+                        let output_ok =
                             crate::create_multimint_from_words(api_path, api_words, api_is_desktop)
-                                .await;
-                        })?;
+                                .await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -11503,11 +11502,10 @@ fn wire__crate__create_new_multimint_impl(
             let api_is_desktop = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
-                transform_result_sse::<_, ()>(
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = Result::<_, ()>::Ok({
-                            crate::create_new_multimint(api_path, api_is_desktop).await;
-                        })?;
+                        let output_ok =
+                            crate::create_new_multimint(api_path, api_is_desktop).await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -13989,11 +13987,9 @@ fn wire__crate__load_multimint_impl(
             let api_is_desktop = <bool>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
-                transform_result_sse::<_, ()>(
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = Result::<_, ()>::Ok({
-                            crate::load_multimint(api_path, api_is_desktop).await;
-                        })?;
+                        let output_ok = crate::load_multimint(api_path, api_is_desktop).await?;
                         Ok(output_ok)
                     })()
                     .await,

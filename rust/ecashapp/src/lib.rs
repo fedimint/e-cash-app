@@ -203,48 +203,52 @@ pub async fn add_recovery_relay(relay: String) -> anyhow::Result<()> {
 }
 
 #[frb]
-pub async fn create_new_multimint(path: String, is_desktop: bool) {
+pub async fn create_new_multimint(path: String, is_desktop: bool) -> anyhow::Result<()> {
     install_crypto_provider().await;
     create_event_bus().await;
     let db = get_database(path).await;
     MULTIMINT
-        .get_or_init(|| async {
-            Multimint::new(db.clone(), MultimintCreation::New)
-                .await
-                .expect("Could not create multimint")
+        .get_or_try_init(|| {
+            let db = db.clone();
+            async move { Multimint::new(db, MultimintCreation::New).await }
         })
-        .await;
+        .await?;
     create_nostr_client(db, is_desktop).await;
+    Ok(())
 }
 
 #[frb]
-pub async fn load_multimint(path: String, is_desktop: bool) {
+pub async fn load_multimint(path: String, is_desktop: bool) -> anyhow::Result<()> {
     install_crypto_provider().await;
     create_event_bus().await;
     let db = get_database(path).await;
     MULTIMINT
-        .get_or_init(|| async {
-            Multimint::new(db.clone(), MultimintCreation::LoadExisting)
-                .await
-                .expect("Could not create multimint")
+        .get_or_try_init(|| {
+            let db = db.clone();
+            async move { Multimint::new(db, MultimintCreation::LoadExisting).await }
         })
-        .await;
+        .await?;
     create_nostr_client(db, is_desktop).await;
+    Ok(())
 }
 
 #[frb]
-pub async fn create_multimint_from_words(path: String, words: Vec<String>, is_desktop: bool) {
+pub async fn create_multimint_from_words(
+    path: String,
+    words: Vec<String>,
+    is_desktop: bool,
+) -> anyhow::Result<()> {
     install_crypto_provider().await;
     create_event_bus().await;
     let db = get_database(path).await;
     MULTIMINT
-        .get_or_init(|| async {
-            Multimint::new(db.clone(), MultimintCreation::NewFromMnemonic { words })
-                .await
-                .expect("Could not create multimint")
+        .get_or_try_init(|| {
+            let db = db.clone();
+            async move { Multimint::new(db, MultimintCreation::NewFromMnemonic { words }).await }
         })
-        .await;
+        .await?;
     create_nostr_client(db, is_desktop).await;
+    Ok(())
 }
 
 #[frb]

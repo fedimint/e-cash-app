@@ -16,7 +16,7 @@ use fedimint_api_client::api::{DynGlobalApi, DynModuleApi, FederationApiExt, Fed
 use fedimint_bip39::{Bip39RootSecretStrategy, Language, Mnemonic};
 use fedimint_client::{
     db::ChronologicalOperationLogKey,
-    error::TransactionSubmitError,
+    error::{ClientSecretError, TransactionSubmitError},
     module::{
         module::{recovery::RecoveryProgress, ClientModule as _},
         oplog::OperationLogEntry,
@@ -1370,21 +1370,56 @@ fn guardian_session_statuses(
         .collect()
 }
 
+/// Store a wallet seed only when the database does not already have one.
+///
+/// Federation clients are derived from this seed. Replacing it makes those
+/// clients unreachable from the app; the funds are only recoverable from the
+/// original mnemonic, if the user wrote it down. A value that does not decode
+/// is still a seed: treating it as absent would replace it too.
+async fn store_new_wallet_seed(db: &Database, entropy: Vec<u8>) -> anyhow::Result<()> {
+    match Client::load_decodable_client_secret_opt::<Vec<u8>>(db).await {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(ClientSecretError::Decode(_)) => {
+            bail!("refusing to replace an existing wallet seed")
+        }
+        Err(err) => return Err(err).context("could not read the stored wallet seed"),
+    }
+
+    match Client::store_encodable_client_secret(db, entropy).await {
+        Ok(()) => Ok(()),
+        // The read above can lose a race with another writer. The client
+        // refuses to overwrite as well, so a seed that appears in between is
+        // left as it was.
+        Err(ClientSecretError::AlreadyExists) => {
+            bail!("refusing to replace an existing wallet seed")
+        }
+        Err(err) => Err(err).context("could not store the wallet seed"),
+    }
+}
+
 impl Multimint {
     pub async fn new(db: Database, creation_type: MultimintCreation) -> anyhow::Result<Self> {
         let start = Instant::now();
         let mnemonic = match creation_type {
             MultimintCreation::New => {
                 let mnemonic = Bip39RootSecretStrategy::<12>::random(&mut thread_rng());
-                Client::store_encodable_client_secret(&db, mnemonic.to_entropy()).await?;
+                store_new_wallet_seed(&db, mnemonic.to_entropy()).await?;
                 info_to_flutter("Created new multimint wallet").await;
                 mnemonic
             }
             MultimintCreation::LoadExisting => {
-                let entropy = Client::load_decodable_client_secret::<Vec<u8>>(&db)
-                    .await
-                    .expect("Could not load existing secret");
-                let mnemonic = Mnemonic::from_entropy(&entropy)?;
+                let entropy = match Client::load_decodable_client_secret::<Vec<u8>>(&db).await {
+                    Ok(entropy) => entropy,
+                    Err(ClientSecretError::NotPresent) => {
+                        bail!("no wallet seed is stored; restore from the seed phrase")
+                    }
+                    Err(ClientSecretError::Decode(_)) => {
+                        bail!("the stored wallet seed is corrupt and was left unchanged")
+                    }
+                    Err(err) => return Err(err).context("could not load the existing wallet seed"),
+                };
+                let mnemonic = Mnemonic::from_entropy(&entropy)
+                    .context("the stored wallet seed is corrupt and was left unchanged")?;
                 info_to_flutter("Loaded existing multimint wallet").await;
                 mnemonic
             }
@@ -1392,7 +1427,7 @@ impl Multimint {
                 let all_words = words.join(" ");
                 let mnemonic =
                     Mnemonic::parse_in_normalized(Language::English, all_words.as_str())?;
-                Client::store_encodable_client_secret(&db, mnemonic.to_entropy()).await?;
+                store_new_wallet_seed(&db, mnemonic.to_entropy()).await?;
                 info_to_flutter("Created new multimint wallet from mnemonic").await;
                 mnemonic
             }

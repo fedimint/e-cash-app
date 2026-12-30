@@ -1919,6 +1919,9 @@
   "recoverWalletDescription": "Restore your wallet using a recovery phrase.",
   "@recoverWalletDescription": {},
 
+  "couldNotOpenWallet": "Could not open this wallet. The saved seed was left unchanged.",
+  "@couldNotOpenWallet": {},
+
   "loadingPrices": "Loading prices...",
   "@loadingPrices": {},
 
